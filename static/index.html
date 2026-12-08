@@ -5323,6 +5323,12 @@ async function bootstrapAuth() {
     const statusResponse = await fetch('/api/auth/status', {cache: 'no-store'});
     authStatus = await readAuthJson(statusResponse);
     if (!statusResponse.ok) throw new Error(getResponseError(authStatus));
+    if (authStatus.database_ready === false) {
+      lockApplication(authStatus);
+      document.getElementById('auth-login-error').textContent =
+        authStatus.message || t('authBackendUnavailable');
+      return false;
+    }
     const resetToken = new URLSearchParams(window.location.search).get('reset_token');
     if (resetToken) {
       lockApplication(authStatus);

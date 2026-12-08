@@ -138,22 +138,45 @@ class MongoAuthService:
         self.client: Optional[AsyncMongoClient] = None
         self.db = None
         self._registration_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         """Connect and create correctness/security indexes."""
-        self.client = AsyncMongoClient(self.uri)
-        await self.client.admin.command("ping")
-        self.db = self.client[self.database_name]
-        await self.db.users.create_index([("email", ASCENDING)], unique=True)
-        await self.db.sessions.create_index([("token_hash", ASCENDING)], unique=True)
-        await self.db.sessions.create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
-        await self.db.sessions.create_index([("user_id", ASCENDING)])
-        await self.db.password_resets.create_index([("token_hash", ASCENDING)], unique=True)
-        await self.db.password_resets.create_index(
-            [("expires_at", ASCENDING)],
-            expireAfterSeconds=0,
-        )
-        await self.db.password_resets.create_index([("user_id", ASCENDING)])
+        async with self._connect_lock:
+            if self.db is not None:
+                return
+            client = AsyncMongoClient(self.uri)
+            database = client[self.database_name]
+            try:
+                await client.admin.command("ping")
+                await database.users.create_index([("email", ASCENDING)], unique=True)
+                await database.sessions.create_index([("token_hash", ASCENDING)], unique=True)
+                await database.sessions.create_index(
+                    [("expires_at", ASCENDING)], expireAfterSeconds=0
+                )
+                await database.sessions.create_index([("user_id", ASCENDING)])
+                await database.password_resets.create_index(
+                    [("token_hash", ASCENDING)], unique=True
+                )
+                await database.password_resets.create_index(
+                    [("expires_at", ASCENDING)], expireAfterSeconds=0
+                )
+                await database.password_resets.create_index([("user_id", ASCENDING)])
+            except Exception:
+                await client.close()
+                raise
+            self.client = client
+            self.db = database
+
+    async def ensure_connected(self) -> bool:
+        """Reconnect after a temporary Atlas outage without crashing the app."""
+        if self.db is not None:
+            return True
+        try:
+            await self.connect()
+        except Exception:
+            return False
+        return True
 
     async def close(self) -> None:
         """Close the database client."""

@@ -234,8 +234,13 @@ def _find_dir_name(task_id: str) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await auth_service.connect()
-    logger.info("[Auth] MongoDB authentication service connected")
+    try:
+        await auth_service.connect()
+        logger.info("[Auth] MongoDB authentication service connected")
+    except Exception as exc:
+        # Keep the health endpoint alive while Atlas is paused or temporarily
+        # unreachable. Authentication requests retry the connection later.
+        logger.error("[Auth] MongoDB unavailable at startup: %s", exc)
     os.makedirs(get_working_dir(), exist_ok=True)
     upload_dir = os.path.join(get_working_dir(), "uploads")
     os.makedirs(upload_dir, exist_ok=True)
@@ -316,6 +321,14 @@ def _is_admin(user: Optional[dict]) -> bool:
     return bool(user and user.get("role") in {"admin", "superadmin"})
 
 
+async def _auth_database_ready() -> bool:
+    """Try to establish the authentication database connection on demand."""
+    ready = await auth_service.ensure_connected()
+    if not ready:
+        logger.warning("[Auth] MongoDB is unavailable; request rejected with 503")
+    return ready
+
+
 @app.middleware("http")
 async def authentication_middleware(request: Request, call_next):
     """Authenticate API requests and expose the identity through a context variable."""
@@ -328,6 +341,12 @@ async def authentication_middleware(request: Request, call_next):
         if path.startswith("/api/auth"):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
+
+    if not await _auth_database_ready():
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Cơ sở dữ liệu đang tạm ngừng. Vui lòng thử lại sau."},
+        )
 
     session_token = request.cookies.get(SESSION_COOKIE, "")
     user = await auth_service.get_user_by_session(session_token)
@@ -470,9 +489,20 @@ def _set_session_cookie(response: JSONResponse, request: Request, token: str) ->
 
 @app.get("/api/auth/status")
 async def auth_status():
+    database_ready = await _auth_database_ready()
+    if not database_ready:
+        return {
+            "ok": True,
+            "database_ready": False,
+            "registration_open": False,
+            "needs_setup": False,
+            "password_reset_available": False,
+            "message": "Cơ sở dữ liệu đang tạm ngừng. Vui lòng thử lại sau.",
+        }
     user_count = await auth_service.count_users()
     return {
         "ok": True,
+        "database_ready": True,
         "registration_open": await auth_service.registration_open(),
         "needs_setup": user_count == 0,
         "password_reset_available": password_email_configured(),
@@ -486,6 +516,8 @@ async def register_account(
     password: str = Form(...),
     name: str = Form(...),
 ):
+    if not await _auth_database_ready():
+        raise HTTPException(status_code=503, detail="Cơ sở dữ liệu đang tạm ngừng")
     try:
         user = await auth_service.register(email, password, name)
         token = await auth_service.create_session(user["id"])
@@ -502,6 +534,8 @@ async def login_account(
     email: str = Form(...),
     password: str = Form(...),
 ):
+    if not await _auth_database_ready():
+        raise HTTPException(status_code=503, detail="Cơ sở dữ liệu đang tạm ngừng")
     try:
         user = await auth_service.authenticate(email, password)
     except AuthError as exc:
@@ -517,6 +551,8 @@ async def login_account(
 @app.post("/api/auth/forgot-password")
 async def forgot_password(email: str = Form(...)):
     """Email a one-time password reset link without revealing account existence."""
+    if not await _auth_database_ready():
+        raise HTTPException(status_code=503, detail="Cơ sở dữ liệu đang tạm ngừng")
     if not password_email_configured():
         raise HTTPException(
             status_code=503,
@@ -554,6 +590,8 @@ async def reset_password(
     token: str = Form(...),
     password: str = Form(...),
 ):
+    if not await _auth_database_ready():
+        raise HTTPException(status_code=503, detail="Cơ sở dữ liệu đang tạm ngừng")
     try:
         await auth_service.reset_password(token, password)
     except AuthError as exc:

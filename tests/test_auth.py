@@ -25,6 +25,41 @@ def test_password_policy_rejects_weak_password():
 
 
 @pytest.mark.asyncio
+async def test_mongodb_outage_does_not_leave_partial_connection(monkeypatch):
+    import core.auth as auth_module
+
+    class FailingAdmin:
+        async def command(self, _name):
+            raise RuntimeError("database unavailable")
+
+    class FailingClient:
+        def __init__(self, _uri):
+            self.admin = FailingAdmin()
+            self.closed = False
+
+        def __getitem__(self, _name):
+            return object()
+
+        async def close(self):
+            self.closed = True
+
+    created = []
+
+    def create_client(uri):
+        client = FailingClient(uri)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(auth_module, "AsyncMongoClient", create_client)
+    service = MongoAuthService(uri="mongodb://unavailable")
+
+    assert await service.ensure_connected() is False
+    assert service.client is None
+    assert service.db is None
+    assert created[0].closed is True
+
+
+@pytest.mark.asyncio
 async def test_mongodb_accounts_sessions_and_roles():
     database_name = f"agnes_auth_test_{uuid.uuid4().hex}"
     service = MongoAuthService(
