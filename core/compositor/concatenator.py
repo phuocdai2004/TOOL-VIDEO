@@ -293,6 +293,182 @@ class VideoConcatenator:
             return 0.0
 
     @staticmethod
+    def _get_video_size(path: str) -> tuple[int, int]:
+        """Read video dimensions without decoding frames into Python memory."""
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
+                    path,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            width, height = result.stdout.strip().split("x", 1)
+            return int(width), int(height)
+        except Exception:
+            return 768, 1152
+
+    @staticmethod
+    def _ass_color(value, alpha: int = 255) -> str:
+        """Convert a CSS-like color into ASS AABBGGRR format."""
+        named = {
+            "black": (0, 0, 0),
+            "white": (255, 255, 255),
+            "red": (255, 0, 0),
+            "green": (0, 128, 0),
+            "blue": (0, 0, 255),
+            "yellow": (255, 255, 0),
+            "cyan": (0, 255, 255),
+            "magenta": (255, 0, 255),
+        }
+        rgb = named["white"]
+        if isinstance(value, (list, tuple)) and len(value) >= 3:
+            rgb = tuple(max(0, min(255, int(part))) for part in value[:3])
+            if len(value) >= 4:
+                alpha = max(0, min(255, int(value[3])))
+        elif isinstance(value, str):
+            raw = value.strip().lower()
+            if raw in named:
+                rgb = named[raw]
+            elif raw.startswith("#") and len(raw) in (4, 7):
+                if len(raw) == 4:
+                    raw = "#" + "".join(char * 2 for char in raw[1:])
+                try:
+                    rgb = tuple(int(raw[index:index + 2], 16) for index in (1, 3, 5))
+                except ValueError:
+                    pass
+        red, green, blue = rgb
+        # ASS alpha is inverted: 00 is opaque and FF is transparent.
+        ass_alpha = 255 - max(0, min(255, alpha))
+        return f"&H{ass_alpha:02X}{blue:02X}{green:02X}{red:02X}"
+
+    @staticmethod
+    def _ass_position(pos, video_width: int, video_height: int) -> tuple[int, str]:
+        """Return ASS alignment and optional per-event position override."""
+        horizontal, vertical = VideoConcatenator._resolve_subtitle_position(
+            pos, video_height=video_height, video_width=video_width,
+        )
+        if isinstance(horizontal, (int, float)) or isinstance(vertical, (int, float)):
+            x = (
+                int(horizontal)
+                if isinstance(horizontal, (int, float))
+                else {"left": 40, "right": video_width - 40}.get(horizontal, video_width // 2)
+            )
+            y = (
+                int(vertical)
+                if isinstance(vertical, (int, float))
+                else {"top": 80, "bottom": video_height - 80}.get(vertical, video_height // 2)
+            )
+            x = max(20, min(x, video_width - 20))
+            y = max(20, min(y, video_height - 20))
+            return 5, f"\\pos({x},{y})"
+
+        row = {"top": 7, "center": 4, "bottom": 1}.get(vertical, 1)
+        column = {"left": 0, "center": 1, "right": 2}.get(horizontal, 1)
+        return row + column, ""
+
+    @staticmethod
+    def _write_ass_subtitles(
+        srt_path: str,
+        ass_path: str,
+        subtitle_style: SubtitleStyle,
+        video_width: int,
+        video_height: int,
+        video_duration: float = 0.0,
+        subtitle_styles: Optional[list] = None,
+    ) -> int:
+        """Convert SRT to ASS so FFmpeg can burn subtitles with low memory."""
+        from core.audio.subtitle import SubtitleGenerator
+
+        style_map = {
+            int(item.get("index", 0)): item
+            for item in (subtitle_styles or [])
+            if int(item.get("index", 0)) > 0
+        }
+        font_name = os.path.splitext(os.path.basename(subtitle_style.font))[0]
+        primary = VideoConcatenator._ass_color(subtitle_style.color)
+        outline = VideoConcatenator._ass_color(subtitle_style.stroke_color)
+        background = VideoConcatenator._ass_color(subtitle_style.bg_color or (0, 0, 0, 0))
+        header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {video_width}
+PlayResY: {video_height}
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,{font_name},{subtitle_style.fontsize},{primary},{primary},{outline},{background},0,0,0,0,100,100,0,0,3,{subtitle_style.stroke_width},0,2,30,30,60,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+        def ass_time(total_seconds: float) -> str:
+            total_seconds = max(0.0, total_seconds)
+            hours = int(total_seconds // 3600)
+            minutes = int((total_seconds % 3600) // 60)
+            seconds = total_seconds % 60
+            return f"{hours}:{minutes:02d}:{seconds:05.2f}"
+
+        events = []
+        available_width = max(1, video_width - 40)
+        with open(srt_path, "r", encoding="utf-8-sig") as source:
+            subtitles = list(srt_lib.parse(source.read()))
+        for subtitle in subtitles:
+            start = subtitle.start.total_seconds()
+            end = subtitle.end.total_seconds()
+            if video_duration > 0:
+                end = min(end, max(0.0, video_duration - 0.01))
+            if end <= start:
+                continue
+
+            entry_style = style_map.get(subtitle.index, {})
+            fontsize = max(12, int(entry_style.get("fontsize", subtitle_style.fontsize)))
+            color = VideoConcatenator._ass_color(
+                entry_style.get("color", subtitle_style.color)
+            )
+            alignment, position_override = VideoConcatenator._ass_position(
+                entry_style.get("position", subtitle_style.position),
+                video_width,
+                video_height,
+            )
+            max_chars = max(8, available_width // fontsize)
+            wrapped = SubtitleGenerator._split_long_text(
+                subtitle.content, max_chars, video_width=video_width, fontsize=fontsize,
+            )
+            escaped = (
+                wrapped.replace("\\", r"\\")
+                .replace("{", r"\{")
+                .replace("}", r"\}")
+                .replace("\r\n", "\n")
+                .replace("\n", r"\N")
+            )
+            overrides = f"\\an{alignment}\\fs{fontsize}\\c{color}{position_override}"
+            events.append(
+                "Dialogue: 0,"
+                f"{ass_time(start)},{ass_time(end)},Default,,0,0,0,,"
+                f"{{{overrides}}}{escaped}"
+            )
+
+        with open(ass_path, "w", encoding="utf-8", newline="\n") as target:
+            target.write(header)
+            if events:
+                target.write("\n".join(events) + "\n")
+        return len(events)
+
+    @staticmethod
+    def _escape_filter_path(path: str) -> str:
+        """Escape a local path for an FFmpeg filter expression."""
+        value = os.path.abspath(path).replace("\\", "/")
+        for old, new in (("\\", r"\\"), (":", r"\:"), ("'", r"\'"), (",", r"\,"), ("[", r"\["), ("]", r"\]")):
+            value = value.replace(old, new)
+        return value
+
+    @staticmethod
     def _run_ffmpeg(cmd: list, desc: str = "") -> None:
         """执行 ffmpeg 命令，失败时抛 RuntimeError。"""
         logger.info(f"[Compositor] ffmpeg: {desc}")
@@ -402,63 +578,65 @@ class VideoConcatenator:
             )
             audio_input = vol_path
 
-        # ── Step 5: render subtitles only, then mux audio with ffmpeg ──
-        video_clip = None
+        # ── Step 5: burn subtitles and mux audio entirely in FFmpeg ──
+        # Keeping decoded frames outside Python avoids MoviePy's high peak RAM
+        # usage on small Render instances.
         rendered_video = video_input
         try:
-            video_clip = VideoFileClip(video_input)
-            target_dur = video_clip.duration
+            target_dur = VideoConcatenator._get_duration(video_input)
+            video_width, video_height = VideoConcatenator._get_video_size(video_input)
 
             # ── 叠加字幕 ──
             if srt_path and os.path.exists(srt_path) and subtitle_style:
-                final = None
-                subs_clips = []
+                ass_path = output_path.replace(".mp4", "_subtitles.ass")
+                tmp_files.append(ass_path)
                 try:
                     per_entry_styles = None
                     if subtitle_styles_path and os.path.exists(subtitle_styles_path):
                         with open(subtitle_styles_path, "r", encoding="utf-8") as f:
                             per_entry_styles = json.load(f)
 
-                    subs_clips = VideoConcatenator._parse_srt_to_clips(
-                        srt_path, subtitle_style, video_clip.w,
-                        video_height=video_clip.h,
+                    subtitle_count = VideoConcatenator._write_ass_subtitles(
+                        srt_path, ass_path, subtitle_style,
+                        video_width=video_width,
+                        video_height=video_height,
                         video_duration=target_dur,
                         subtitle_styles=per_entry_styles,
                     )
-                    if subs_clips:
+                    if subtitle_count:
                         rendered_video = output_path.replace(
                             ".mp4", "_subtitled_silent.mp4"
                         )
                         tmp_files.append(rendered_video)
-                        final = CompositeVideoClip([
-                            video_clip.without_audio(), *subs_clips,
-                        ])
-                        final.write_videofile(
-                            rendered_video,
-                            codec="libx264",
-                            audio=False,
-                            fps=_VIDEO_FPS,
-                            preset=_VIDEO_PRESET,
-                            threads=_VIDEO_THREADS,
-                            logger="bar",
+                        ass_filter = (
+                            "ass=filename='"
+                            f"{VideoConcatenator._escape_filter_path(ass_path)}'"
+                        )
+                        from core.config import resolve_font_path
+                        font_path = resolve_font_path(subtitle_style.font)
+                        fonts_dir = os.path.dirname(font_path)
+                        if fonts_dir and os.path.isdir(fonts_dir):
+                            ass_filter += (
+                                ":fontsdir='"
+                                f"{VideoConcatenator._escape_filter_path(fonts_dir)}'"
+                            )
+                        VideoConcatenator._run_ffmpeg(
+                            [
+                                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                                "-nostats", "-y", "-i", video_input,
+                                "-vf", ass_filter, "-an", "-c:v", "libx264",
+                                "-preset", _VIDEO_PRESET,
+                                "-threads", str(_VIDEO_THREADS),
+                                "-pix_fmt", "yuv420p", "-r", str(_VIDEO_FPS),
+                                "-movflags", "+faststart", rendered_video,
+                            ],
+                            desc=f"burn {subtitle_count} subtitles (low memory)",
                         )
                 except Exception as e:
                     logger.warning(
                         f"[Compositor] Subtitle overlay failed: {e}, muxing without subtitles"
                     )
                     rendered_video = video_input
-                finally:
-                    if final is not None:
-                        final.close()
-                    for subtitle_clip in subs_clips:
-                        try:
-                            subtitle_clip.close()
-                        except Exception:
-                            pass
-
-            if video_clip is not None:
-                video_clip.close()
-                video_clip = None
 
             VideoConcatenator._run_ffmpeg(
                 [
@@ -472,8 +650,6 @@ class VideoConcatenator:
                 desc="mux narration audio",
             )
         finally:
-            if video_clip is not None:
-                video_clip.close()
             for tmp in tmp_files:
                 if os.path.exists(tmp):
                     try:
